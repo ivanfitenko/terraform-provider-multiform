@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -63,16 +62,18 @@ func readConfigSnapshot(z *zip.Reader) (*configload.Snapshot, error) {
 
 		case strings.HasPrefix(file.Name, configSnapshotModulePrefix):
 			relName := file.Name[len(configSnapshotModulePrefix):]
-			moduleKey, fileName := path.Split(relName)
-
-			// moduleKey should currently have a trailing slash on it, which we
-			// can use to recognize the difference between the root module
-			// (just a trailing slash) and no module path at all (empty string).
-			if moduleKey == "" {
+			// The module key never contains "/" (real keys are "."-separated,
+			// e.g. "module.foo.module.bar"), so it is everything before the
+			// first slash. The file name may contain further slashes: files
+			// folded in from other directories are keyed by their path
+			// relative to the module's directory.
+			idx := strings.IndexByte(relName, '/')
+			if idx < 0 {
 				// ignore invalid config entry
 				continue
 			}
-			moduleKey = moduleKey[:len(moduleKey)-1] // trim trailing slash
+			moduleKey := relName[:idx]
+			fileName := relName[idx+1:]
 
 			r, err := file.Open()
 			if err != nil {

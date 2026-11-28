@@ -5,6 +5,8 @@ package configs
 
 import (
 	"fmt"
+	"maps"
+	"path/filepath"
 
 	"github.com/hashicorp/hcl/v2"
 
@@ -60,6 +62,41 @@ type Module struct {
 	Checks map[string]*Check
 
 	Tests map[string]*TestFile
+
+	// KnownBackends records, keyed by a canonical key (see
+	// backendConfigKey), every backend block that was folded in from a
+	// MULTIFORM_INCLUDES directory and discarded (see appendFile).
+	//
+	// resolveRemoteStateReferences uses the key to recognize a
+	// terraform_remote_state data source pointed at one of our own folded-in
+	// directories, so references to it can be spliced to the real
+	// underlying expression instead of attempting a real backend read. The
+	// state-handling mode uses the retained *Backend itself (its Type,
+	// Config body and DeclRange, from which the owning directory can be
+	// recovered via filepath.Dir) to instantiate that directory's own
+	// backend.
+	KnownBackends map[string]*Backend
+
+	// PendingCrossDirEqualities are the cross-directory deduplication
+	// comparisons that could only be settled by evaluating expressions; see
+	// the comment at the top of cross_dir_dedup.go.
+	PendingCrossDirEqualities []*PendingCrossDirEquality
+
+	// KnownVariableDirs records every folded-in directory that declares at
+	// least one variable, with the namespace its variables were renamed to
+	// (see variable_namespacing.go). The local backend uses it to find the
+	// tfvars files whose values belong to those variables.
+	KnownVariableDirs map[string]string
+
+	// UseStates and PreferredState come from MULTIFORM_USE_STATES and
+	// MULTIFORM_PREFERRED_STATE (see multiformStateConfig). UseStates selects
+	// which backend(s) an apply writes: the root's own ("global"), each
+	// folded-in directory's own ("local") or both ("global_and_local").
+	// PreferredState selects which state is the planning baseline: the
+	// root's ("global") or the one assembled from the folded-in directories'
+	// backends ("local"). Both are only meaningful on the root module.
+	UseStates      string
+	PreferredState string
 }
 
 // File describes the contents of a single configuration file.
@@ -122,8 +159,18 @@ func NewModuleWithTests(primaryFiles, overrideFiles []*File, testFiles map[strin
 // analysis of the returned Module is still possible in this case, but the
 // module will probably not be semantically valid.
 func NewModule(primaryFiles, overrideFiles []*File) (*Module, hcl.Diagnostics) {
+	return newModule(primaryFiles, overrideFiles, "")
+}
+
+// newModule is NewModule for a module whose primary and override files were
+// read from sourceDir and, possibly, from further directories folded into it
+// (see IncludesEnvVar). A file whose directory differs from sourceDir is
+// treated as folded in. If sourceDir is empty no file is, which is the
+// behavior of plain NewModule.
+func newModule(primaryFiles, overrideFiles []*File, sourceDir string) (*Module, hcl.Diagnostics) {
 	var diags hcl.Diagnostics
 	mod := &Module{
+		SourceDir:          sourceDir,
 		ProviderConfigs:    map[string]*Provider{},
 		ProviderLocalNames: map[addrs.Provider]string{},
 		Variables:          map[string]*Variable{},
@@ -142,18 +189,39 @@ func NewModule(primaryFiles, overrideFiles []*File) (*Module, hcl.Diagnostics) {
 
 	// Process the required_providers blocks first, to ensure that all
 	// resources have access to the correct provider FQNs
+	//
+	// Each directory (the module's own, and every folded-in one) may have
+	// only one required_providers block, but the blocks of different
+	// directories are merged per provider: see mergeRequiredProviders.
+	requirementsDirs := map[string]*RequiredProviders{}
+	var firstRequirements *RequiredProviders
 	for _, file := range primaryFiles {
 		for _, r := range file.RequiredProviders {
-			if mod.ProviderRequirements != nil {
+			dir := filepath.Dir(r.DeclRange.Filename)
+			if previous, exists := requirementsDirs[dir]; exists {
 				diags = append(diags, &hcl.Diagnostic{
 					Severity: hcl.DiagError,
 					Summary:  "Duplicate required providers configuration",
-					Detail:   fmt.Sprintf("A module may have only one required providers configuration. The required providers were previously configured at %s.", mod.ProviderRequirements.DeclRange),
+					Detail:   fmt.Sprintf("A module may have only one required providers configuration. The required providers were previously configured at %s.", previous.DeclRange),
 					Subject:  &r.DeclRange,
 				})
 				continue
 			}
-			mod.ProviderRequirements = r
+			requirementsDirs[dir] = r
+
+			if mod.ProviderRequirements == nil {
+				mod.ProviderRequirements = r
+				firstRequirements = r
+				continue
+			}
+			if mod.ProviderRequirements == firstRequirements {
+				// Don't merge into the first file's own block.
+				mod.ProviderRequirements = &RequiredProviders{
+					RequiredProviders: maps.Clone(firstRequirements.RequiredProviders),
+					DeclRange:         firstRequirements.DeclRange,
+				}
+			}
+			diags = append(diags, mod.mergeRequiredProviders(r)...)
 		}
 	}
 
@@ -194,6 +262,11 @@ func NewModule(primaryFiles, overrideFiles []*File) (*Module, hcl.Diagnostics) {
 		diags = append(diags, mod.resolveStateStoreProviderType()...)
 	}
 
+	// Splice references to any terraform_remote_state data source pointed at
+	// one of our own folded-in directories' backends to point directly at
+	// the real underlying expression instead.
+	resolveRemoteStateReferences(mod)
+
 	return mod, diags
 }
 
@@ -224,7 +297,22 @@ func (m *Module) appendFile(file *File) hcl.Diagnostics {
 
 	m.ActiveExperiments = experiments.SetUnion(m.ActiveExperiments, file.ActiveExperiments)
 
+	// Only the state storage configuration of the module's own directory is
+	// honored. Those of folded-in directories are dropped rather than
+	// treated as conflicts, since each such directory is also expected to be
+	// usable as a standalone configuration with its own backend. A dropped
+	// backend is remembered in KnownBackends.
 	for _, b := range file.Backends {
+		if m.isFolded(b.DeclRange.Filename) {
+			if key, ok := backendConfigKey(b.Type, b.Config, filepath.Dir(b.DeclRange.Filename)); ok {
+				if m.KnownBackends == nil {
+					m.KnownBackends = make(map[string]*Backend)
+				}
+				m.KnownBackends[key] = b
+			}
+			continue
+		}
+
 		if m.Backend != nil {
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
@@ -239,6 +327,9 @@ func (m *Module) appendFile(file *File) hcl.Diagnostics {
 	}
 
 	for _, ss := range file.StateStores {
+		if m.isFolded(ss.DeclRange.Filename) {
+			continue
+		}
 		if m.StateStore != nil {
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
@@ -253,6 +344,9 @@ func (m *Module) appendFile(file *File) hcl.Diagnostics {
 	}
 
 	for _, c := range file.CloudConfigs {
+		if m.isFolded(c.DeclRange.Filename) {
+			continue
+		}
 		if m.CloudConfig != nil {
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
@@ -309,6 +403,21 @@ func (m *Module) appendFile(file *File) hcl.Diagnostics {
 	for _, pc := range file.ProviderConfigs {
 		key := pc.moduleUniqueKey()
 		if existing, exists := m.ProviderConfigs[key]; exists {
+			if m.isCrossDir(existing.DeclRange, pc.DeclRange) {
+				what := fmt.Sprintf("A provider configuration for %q with alias %q", existing.Name, existing.Alias)
+				if existing.Alias == "" {
+					what = fmt.Sprintf("A default (non-aliased) provider configuration for %q", existing.Name)
+				}
+				conflict := conflictDiag(
+					"Conflicting provider configuration",
+					fmt.Sprintf("%s was already declared at %s, with different settings. "+crossDirConflictAdvice, what, existing.DeclRange, "provider configurations"),
+					pc.DeclRange,
+				)
+				if d := m.dedupCrossDir(providerConfigsEqual(existing.Config, pc.Config), conflict); d != nil {
+					diags = append(diags, d)
+				}
+				continue
+			}
 			if existing.Alias == "" {
 				diags = append(diags, &hcl.Diagnostic{
 					Severity: hcl.DiagError,
@@ -343,6 +452,17 @@ func (m *Module) appendFile(file *File) hcl.Diagnostics {
 	}
 
 	for _, v := range file.Variables {
+		if m.isFolded(v.DeclRange.Filename) {
+			dir := filepath.Dir(v.DeclRange.Filename)
+			if m.KnownVariableDirs == nil {
+				m.KnownVariableDirs = make(map[string]string)
+			}
+			m.KnownVariableDirs[dir] = FoldedDirNamespace(m.SourceDir, dir)
+		}
+
+		// Every folded-in directory's variables are namespaced by the time
+		// they get here, so a name collision can only be a genuine
+		// duplicate within one directory.
 		if existing, exists := m.Variables[v.Name]; exists {
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
@@ -368,6 +488,17 @@ func (m *Module) appendFile(file *File) hcl.Diagnostics {
 
 	for _, o := range file.Outputs {
 		if existing, exists := m.Outputs[o.Name]; exists {
+			if m.isCrossDir(existing.DeclRange, o.DeclRange) {
+				conflict := conflictDiag(
+					"Conflicting output definition",
+					fmt.Sprintf("An output named %q was already defined at %s, with different settings. "+crossDirConflictAdvice+" Rename one of them if they are meant to be distinct.", o.Name, existing.DeclRange, "outputs"),
+					o.DeclRange,
+				)
+				if d := m.dedupCrossDir(outputsEqual(existing, o), conflict); d != nil {
+					diags = append(diags, d)
+				}
+				continue
+			}
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
 				Summary:  "Duplicate output definition",
@@ -425,6 +556,17 @@ func (m *Module) appendFile(file *File) hcl.Diagnostics {
 	for _, r := range file.DataResources {
 		key := r.moduleUniqueKey()
 		if existing, exists := m.DataResources[key]; exists {
+			if m.isCrossDir(existing.DeclRange, r.DeclRange) {
+				conflict := conflictDiag(
+					fmt.Sprintf("Conflicting data %q configuration", existing.Type),
+					fmt.Sprintf("A %s data resource named %q was already declared at %s, with different settings. "+crossDirConflictAdvice, existing.Type, existing.Name, existing.DeclRange, "data resources"),
+					r.DeclRange,
+				)
+				if d := m.dedupCrossDir(dataResourcesEqual(existing, r), conflict); d != nil {
+					diags = append(diags, d)
+				}
+				continue
+			}
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
 				Summary:  fmt.Sprintf("Duplicate data %q configuration", existing.Type),

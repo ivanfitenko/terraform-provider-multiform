@@ -1,0 +1,15 @@
+# Runtime artifacts from actually running this example (terraform init/plan/
+# apply) - regenerated locally by anyone who tries it, never meant to be
+# committed.
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+
+# Saved plan written by check.sh
+*.plan
+
+# Convenience symlink to the locally-built multiform binary - points
+# outside the repo checkout, never meant to be committed (same as the
+# old `terraform` symlink it replaced).
+/multiform

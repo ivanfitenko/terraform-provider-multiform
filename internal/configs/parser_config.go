@@ -76,9 +76,23 @@ func (p *Parser) LoadMockDataFile(path string, useForPlanDefault bool) (*MockDat
 }
 
 func (p *Parser) loadConfigFile(path string, override bool) (*File, hcl.Diagnostics) {
+	return p.loadConfigFileNamespaced(path, override, "")
+}
+
+// loadConfigFileNamespaced is loadConfigFile, but if namespace is not empty
+// every variable declaration and var.X reference in the file is first
+// namespaced (see variable_namespacing.go). It is used for the files of a
+// directory folded in via MULTIFORM_INCLUDES, so that its variables can
+// never collide with those of another folded-in directory or of the root.
+// The rewrite is applied at most once per file path.
+func (p *Parser) loadConfigFileNamespaced(path string, override bool, namespace string) (*File, hcl.Diagnostics) {
 	body, diags := p.LoadHCLFile(path)
 	if body == nil {
 		return nil, diags
+	}
+	if namespace != "" && !p.namespacedFiles[path] {
+		namespaceFoldedInFile(body, namespace)
+		p.namespacedFiles[path] = true
 	}
 
 	return parseConfigFile(body, diags, override, p.allowExperiments)

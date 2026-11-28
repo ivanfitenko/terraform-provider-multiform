@@ -45,7 +45,7 @@ func (b *Local) localRun(op *backendrun.Operation) (*backendrun.LocalRun, *confi
 
 	// Get the latest state.
 	log.Printf("[TRACE] backend/local: requesting state manager for workspace %q", op.Workspace)
-	s, sDiags := b.StateMgr(op.Workspace)
+	s, sDiags := b.primaryStateMgr(op.Workspace)
 	if sDiags.HasErrors() {
 		diags = diags.Append(fmt.Errorf("error loading state: %w", sDiags.Err()))
 		return nil, nil, nil, diags
@@ -179,23 +179,46 @@ func (b *Local) localRunDirect(op *backendrun.Operation, run *backendrun.LocalRu
 		))
 	}
 
+	// Values from folded-in directories' own tfvars fill gaps only: anything
+	// already in op.Variables takes precedence.
+	opVariables := op.Variables
+	if len(config.Module.KnownVariableDirs) > 0 {
+		foldedVars, foldedDiags := foldedDirTfvars(config.Module)
+		diags = diags.Append(foldedDiags)
+		if diags.HasErrors() {
+			return nil, nil, diags
+		}
+		opVariables = make(map[string]backendrun.UnparsedVariableValue, len(foldedVars)+len(op.Variables))
+		for name, v := range foldedVars {
+			opVariables[name] = v
+		}
+		for name, v := range op.Variables {
+			opVariables[name] = v
+		}
+	}
+
 	var rawVariables map[string]backendrun.UnparsedVariableValue
 	if op.AllowUnsetVariables {
 		// Rather than prompting for input, we'll just stub out the required
 		// but unset variables with unknown values to represent that they are
 		// placeholders for values the user would need to provide for other
 		// operations.
-		rawVariables = b.stubUnsetRequiredVariables(op.Variables, config.Module.Variables)
+		rawVariables = b.stubUnsetRequiredVariables(opVariables, config.Module.Variables)
 	} else {
 		// If interactive input is enabled, we might gather some more variable
 		// values through interactive prompts.
 		// TODO: Need to route the operation context through into here, so that
 		// the interactive prompts can be sensitive to its timeouts/etc.
-		rawVariables = b.interactiveCollectVariables(context.TODO(), op.Variables, config.Module.Variables, op.UIIn)
+		rawVariables = b.interactiveCollectVariables(context.TODO(), opVariables, config.Module.Variables, op.UIIn)
 	}
 
 	variables, varDiags := backendrun.ParseVariableValues(rawVariables, config.Module.Variables)
 	diags = diags.Append(varDiags)
+	if diags.HasErrors() {
+		return nil, nil, diags
+	}
+
+	diags = diags.Append(resolveCrossDirDedup(config, variables))
 	if diags.HasErrors() {
 		return nil, nil, diags
 	}
@@ -214,8 +237,18 @@ func (b *Local) localRunDirect(op *backendrun.Operation, run *backendrun.LocalRu
 	run.PlanOpts = planOpts
 
 	// For a "direct" local run, the input state is the most recently stored
-	// snapshot, from the previous run.
-	run.InputState = s.State()
+	// snapshot, from the previous run. With MULTIFORM_PREFERRED_STATE=local it
+	// is instead assembled from the folded-in directories' own backends.
+	if config.Module.PreferredState == configs.PreferredStateLocal {
+		mergedState, mergeDiags := mergeKnownBackendStates(op, config.Module)
+		diags = diags.Append(mergeDiags)
+		if mergeDiags.HasErrors() {
+			return nil, nil, diags
+		}
+		run.InputState = mergedState
+	} else {
+		run.InputState = s.State()
+	}
 
 	tfCtx, moreDiags := terraform.NewContext(coreOpts)
 	diags = diags.Append(moreDiags)

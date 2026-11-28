@@ -99,6 +99,13 @@ type Operation struct {
 	// this operation.
 	DependencyLocks *depsfile.Locks
 
+	// BackendResolver maps a backend type name to its constructor, like
+	// backendInit.Backend. The local backend uses it to instantiate the
+	// backends of folded-in directories for multiform's per-directory state
+	// handling; it cannot import the registry itself because the registry
+	// imports the local backend. May be nil.
+	BackendResolver func(name string) backend.InitFn
+
 	// Hooks can be used to perform actions triggered by various events during
 	// the operation's lifecycle.
 	Hooks []terraform.Hook

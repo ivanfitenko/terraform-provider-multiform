@@ -27,6 +27,17 @@ type Parser struct {
 	// for itself whether to enable it so that tests can cover both the
 	// allowed and not-allowed situations.
 	allowExperiments bool
+
+	// namespacedFiles records, by file path, which files have already had
+	// the variable namespacing rewrite of variable_namespacing.go applied.
+	// The parser caches the syntax tree of every file it reads and the
+	// rewrite mutates that tree in place, while the same file may be loaded
+	// more than once per CLI invocation. Whether a rewrite already happened
+	// must be tracked by file identity: a folded-in directory's own variable
+	// that happens to be named like a namespaced one (say
+	// "ingress_external_domain") cannot be told apart from an already
+	// renamed "external_domain" by looking at names.
+	namespacedFiles map[string]bool
 }
 
 // NewParser creates and returns a new Parser that reads files from the given
@@ -38,8 +49,9 @@ func NewParser(fs afero.Fs) *Parser {
 	}
 
 	return &Parser{
-		fs: afero.Afero{Fs: fs},
-		p:  hclparse.NewParser(),
+		fs:              afero.Afero{Fs: fs},
+		p:               hclparse.NewParser(),
+		namespacedFiles: make(map[string]bool),
 	}
 }
 

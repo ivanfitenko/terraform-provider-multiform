@@ -366,7 +366,17 @@ func (i *ModuleInstaller) installLocalModule(req *configs.ModuleRequest, key str
 	// For local sources we don't actually need to modify the
 	// filesystem at all because the parent already wrote
 	// the files we need, and so we just load up what's already here.
-	newDir := filepath.Join(parentRecord.Dir, req.SourceAddr.String())
+	//
+	// A relative source resolves against the directory of the file holding
+	// the module call. That is normally parentRecord.Dir, but a call declared
+	// in a directory folded into the root module must resolve against the
+	// directory it was folded in from. Module calls in test files are the
+	// exception: they always resolve against the module under test.
+	baseDir := parentRecord.Dir
+	if !strings.HasSuffix(req.CallRange.Filename, ".tftest.hcl") && !strings.HasSuffix(req.CallRange.Filename, ".tftest.json") {
+		baseDir = filepath.Dir(req.CallRange.Filename)
+	}
+	newDir := filepath.Join(baseDir, req.SourceAddr.String())
 
 	log.Printf("[TRACE] ModuleInstaller: %s uses directory from parent: %s", key, newDir)
 	// it is possible that the local directory is a symlink

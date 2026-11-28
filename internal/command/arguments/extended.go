@@ -275,6 +275,8 @@ func extendedFlagSet(name string, state *State, operation *Operation, vars *Vars
 		panic("use defaultFlagSet")
 	}
 
+	addMultiformFlags(f)
+
 	if state != nil {
 		f.BoolVar(&state.Lock, "lock", true, "lock")
 		f.DurationVar(&state.LockTimeout, "lock-timeout", 0, "lock-timeout")

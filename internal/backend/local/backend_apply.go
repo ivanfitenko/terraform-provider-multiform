@@ -445,19 +445,38 @@ func (b *Local) opApply(
 
 	// Store the final state
 	runningOp.State = applyState
-	err := statemgr.WriteAndPersist(opState, applyState, schemas)
-	if err != nil {
-		// Export the state file from the state manager and assign the new
-		// state. This is needed to preserve the existing serial and lineage.
-		stateFile := statemgr.Export(opState)
-		if stateFile == nil {
-			stateFile = &statefile.File{}
-		}
-		stateFile.State = applyState
 
-		diags = diags.Append(b.backupStateForError(stateFile, err, op.View))
-		op.ReportResult(runningOp, diags)
-		return
+	// MULTIFORM_USE_STATES selects which backend(s) get written: the primary
+	// one, each folded-in directory's own, or both.
+	useStates := configs.UseStatesGlobal
+	if lr.Config != nil && lr.Config.Module != nil && lr.Config.Module.UseStates != "" {
+		useStates = lr.Config.Module.UseStates
+	}
+
+	if useStates != configs.UseStatesLocal {
+		err := statemgr.WriteAndPersist(opState, applyState, schemas)
+		if err != nil {
+			// Export the state file from the state manager and assign the new
+			// state. This is needed to preserve the existing serial and lineage.
+			stateFile := statemgr.Export(opState)
+			if stateFile == nil {
+				stateFile = &statefile.File{}
+			}
+			stateFile.State = applyState
+
+			diags = diags.Append(b.backupStateForError(stateFile, err, op.View))
+			op.ReportResult(runningOp, diags)
+			return
+		}
+	}
+
+	if useStates == configs.UseStatesLocal || useStates == configs.UseStatesGlobalAndLocal {
+		localDiags := writeKnownBackendStates(op, lr.Config.Module, applyState, schemas)
+		diags = diags.Append(localDiags)
+		if localDiags.HasErrors() {
+			op.ReportResult(runningOp, diags)
+			return
+		}
 	}
 
 	if applyDiags.HasErrors() {

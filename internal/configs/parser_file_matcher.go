@@ -75,6 +75,25 @@ func (p *Parser) dirFileSet(dir string, opts ...Option) (ConfigFileSet, hcl.Diag
 		return fileSet, diags
 	}
 
+	// Fold the configuration files of every directory listed in
+	// MULTIFORM_INCLUDES into the same file set, as if they were colocated
+	// with dir. Only the top-level files of an included directory are
+	// folded: matcher-specific subdirectories (such as the test directory)
+	// are only ever read from dir itself.
+	for _, subDir := range includedDirs(dir) {
+		subDiags := p.rootFiles(subDir, cfg.matchers, &fileSet)
+		for _, d := range subDiags {
+			if d.Summary == "Failed to read module directory" {
+				d.Summary = "Failed to read included directory"
+				d.Detail = fmt.Sprintf("Included directory %s does not exist or cannot be read.", subDir)
+			}
+		}
+		diags = append(diags, subDiags...)
+	}
+	if diags.HasErrors() {
+		return fileSet, diags
+	}
+
 	// Process matcher-specific files
 	for _, matcher := range cfg.matchers {
 		matcherDiags := matcher.DirFiles(dir, cfg, &fileSet)

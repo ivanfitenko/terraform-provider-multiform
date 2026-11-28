@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	version "github.com/hashicorp/go-version"
@@ -186,7 +187,17 @@ func (l *Loader) addModuleToSnapshot(snap *Snapshot, key string, dir string, sou
 	files = append(files, overrideFiles...)
 	sources := l.Sources() // should be populated with all the files we need by now
 	for _, filePath := range files {
-		filename := filepath.Base(filePath)
+		// Keyed by path relative to the module's own directory rather than by
+		// bare filename: files folded in from other directories (see
+		// configs.IncludesEnvVar) routinely share names such as main.tf, and
+		// keying by name alone would keep only one of them. For a file
+		// directly inside dir the relative path is just its name.
+		relPath, relErr := filepath.Rel(dir, filePath)
+		if relErr != nil {
+			relPath = filepath.Base(filePath)
+		}
+		relPath = filepath.Clean(relPath)
+
 		src, exists := sources[filePath]
 		if !exists {
 			diags = append(diags, &hcl.Diagnostic{
@@ -196,7 +207,7 @@ func (l *Loader) addModuleToSnapshot(snap *Snapshot, key string, dir string, sou
 			})
 			continue
 		}
-		snapMod.Files[filepath.Clean(filename)] = src
+		snapMod.Files[relPath] = src
 	}
 
 	snap.Modules[key] = snapMod
@@ -246,8 +257,11 @@ func (fs snapshotFS) Open(name string) (afero.File, error) {
 	// need to support the path forms that our own loader and parser will
 	// generate.
 
-	dir := filepath.Dir(name)
-	fn := filepath.Base(name)
+	// A module's Files map can contain several levels of virtual
+	// subdirectory, since files folded in from other directories are keyed
+	// by their path relative to the module's own directory. So besides the
+	// exact-module-directory case, resolving a name also means checking
+	// whether it falls inside some module's directory.
 	directDir := filepath.Clean(name)
 
 	// First we'll check to see if this is an exact path for a module directory.
@@ -255,39 +269,52 @@ func (fs snapshotFS) Open(name string) (afero.File, error) {
 	// because a module in a child directory of another module can otherwise
 	// appear to be a file in that parent directory.
 	for _, candidate := range fs.snap.Modules {
-		modDir := filepath.Clean(candidate.Dir)
-		if modDir == directDir {
-			// We've matched the module directory itself
-			filenames := slices.Sorted(maps.Keys(candidate.Files))
-			return &snapshotDir{
-				filenames: filenames,
-			}, nil
+		if filepath.Clean(candidate.Dir) == directDir {
+			return &snapshotDir{filenames: immediateChildren(candidate.Files, "")}, nil
 		}
 	}
 
-	// If we get here then the given path isn't a module directory exactly, so
-	// we'll treat it as a file path and try to find a module directory it
-	// could be located in.
-	var modSnap *SnapshotModule
 	for _, candidate := range fs.snap.Modules {
-		modDir := filepath.Clean(candidate.Dir)
-		if modDir == dir {
-			modSnap = candidate
-			break
+		rel, err := filepath.Rel(filepath.Clean(candidate.Dir), directDir)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		rel = filepath.Clean(rel)
+
+		if src, exists := candidate.Files[rel]; exists {
+			return &snapshotFile{src: src}, nil
+		}
+		if children := immediateChildren(candidate.Files, rel); len(children) > 0 {
+			return &snapshotDir{filenames: children}, nil
 		}
 	}
-	if modSnap == nil {
-		return nil, os.ErrNotExist
-	}
 
-	src, exists := modSnap.Files[fn]
-	if !exists {
-		return nil, os.ErrNotExist
-	}
+	return nil, os.ErrNotExist
+}
 
-	return &snapshotFile{
-		src: src,
-	}, nil
+// immediateChildren returns the sorted base names of the entries of files
+// that are direct children of the virtual directory named by prefix, which
+// may be nested. An empty prefix means the module's own directory.
+func immediateChildren(files map[string][]byte, prefix string) []string {
+	seen := make(map[string]struct{})
+	for name := range files {
+		rel := name
+		if prefix != "" {
+			p := prefix + string(filepath.Separator)
+			if !strings.HasPrefix(name, p) {
+				continue
+			}
+			rel = name[len(p):]
+		}
+		if rel == "" {
+			continue
+		}
+		if i := strings.IndexRune(rel, filepath.Separator); i >= 0 {
+			rel = rel[:i]
+		}
+		seen[rel] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(seen))
 }
 
 func (fs snapshotFS) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {

@@ -51,14 +51,14 @@ func (p *Parser) LoadConfigDir(path string, opts ...Option) (*Module, hcl.Diagno
 	}
 
 	// Load the .tf configuration files
-	primary, fDiags := p.loadFiles(fileSet.Primary, false)
+	primary, fDiags := p.loadFiles(fileSet.Primary, false, path)
 	diags = diags.Extend(fDiags)
 
-	override, fDiags := p.loadFiles(fileSet.Override, true)
+	override, fDiags := p.loadFiles(fileSet.Override, true, path)
 	diags = diags.Extend(fDiags)
 
 	// Initialize the module
-	mod, modDiags := NewModule(primary, override)
+	mod, modDiags := newModule(primary, override, path)
 	diags = diags.Extend(modDiags)
 
 	// Check if we need to load test files
@@ -82,6 +82,11 @@ func (p *Parser) LoadConfigDir(path string, opts ...Option) (*Module, hcl.Diagno
 
 	if mod != nil {
 		mod.SourceDir = path
+
+		useStates, preferredState, mcDiags := multiformStateConfig()
+		diags = diags.Extend(mcDiags)
+		mod.UseStates = useStates
+		mod.PreferredState = preferredState
 	}
 
 	return mod, diags
@@ -158,18 +163,20 @@ func (p *Parser) IsConfigDir(path string, opts ...Option) bool {
 	return (len(pathSet.Primary) + len(pathSet.Override)) > 0
 }
 
-func (p *Parser) loadFiles(paths []string, override bool) ([]*File, hcl.Diagnostics) {
+// loadFiles loads each of paths as a config file. rootDir is the directory of
+// the module being loaded: a file from any other directory was folded in via
+// MULTIFORM_INCLUDES and has its variables namespaced to that directory.
+func (p *Parser) loadFiles(paths []string, override bool, rootDir string) ([]*File, hcl.Diagnostics) {
 	var files []*File
 	var diags hcl.Diagnostics
 
 	for _, path := range paths {
-		var f *File
-		var fDiags hcl.Diagnostics
-		if override {
-			f, fDiags = p.LoadConfigFileOverride(path)
-		} else {
-			f, fDiags = p.LoadConfigFile(path)
+		namespace := ""
+		if dir := filepath.Dir(path); dir != filepath.Clean(rootDir) {
+			namespace = FoldedDirNamespace(rootDir, dir)
 		}
+
+		f, fDiags := p.loadConfigFileNamespaced(path, override, namespace)
 		diags = append(diags, fDiags...)
 		if f != nil {
 			files = append(files, f)
