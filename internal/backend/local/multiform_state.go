@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/hashicorp/hcl/v2/hcldec"
 	"github.com/zclconf/go-cty/cty"
@@ -124,6 +125,20 @@ func resolveLocalBackendPath(configVal cty.Value, baseDir string) cty.Value {
 	return cty.ObjectVal(attrs)
 }
 
+// sortedKnownBackends returns mod's folded-in backends ordered by the path of
+// the directory that declares them, so that every run visits the directories
+// (and reports any errors) in the same order.
+func sortedKnownBackends(mod *configs.Module) []*configs.Backend {
+	backends := make([]*configs.Backend, 0, len(mod.KnownBackends))
+	for _, b := range mod.KnownBackends {
+		backends = append(backends, b)
+	}
+	sort.Slice(backends, func(i, j int) bool {
+		return backends[i].DeclRange.Filename < backends[j].DeclRange.Filename
+	})
+	return backends
+}
+
 // mergeKnownBackendStates reads the current state of each of mod's
 // KnownBackends through its own backend and unions the whole of it, child
 // modules included, into one state. This is the planning baseline when
@@ -140,7 +155,7 @@ func mergeKnownBackendStates(op *backendrun.Operation, mod *configs.Module) (*st
 	var diags tfdiags.Diagnostics
 	merged := states.NewState()
 
-	for _, knownBackend := range mod.KnownBackends {
+	for _, knownBackend := range sortedKnownBackends(mod) {
 		dirBackend, kbDiags := instantiateKnownBackend(knownBackend, op.BackendResolver)
 		diags = diags.Append(kbDiags)
 		if kbDiags.HasErrors() {
@@ -198,8 +213,13 @@ func writeKnownBackendStates(op *backendrun.Operation, mod *configs.Module, appl
 	}
 
 	backendsByDir := make(map[string]*configs.Backend, len(mod.KnownBackends))
-	for _, knownBackend := range mod.KnownBackends {
-		backendsByDir[filepath.Dir(knownBackend.DeclRange.Filename)] = knownBackend
+	var dirOrder []string
+	for _, knownBackend := range sortedKnownBackends(mod) {
+		dir := filepath.Dir(knownBackend.DeclRange.Filename)
+		if _, seen := backendsByDir[dir]; !seen {
+			dirOrder = append(dirOrder, dir)
+		}
+		backendsByDir[dir] = knownBackend
 	}
 
 	dirStates := make(map[string]*states.State, len(backendsByDir))
@@ -245,7 +265,8 @@ func writeKnownBackendStates(op *backendrun.Operation, mod *configs.Module, appl
 		}
 	}
 
-	for dir, knownBackend := range backendsByDir {
+	for _, dir := range dirOrder {
+		knownBackend := backendsByDir[dir]
 		dirBackend, kbDiags := instantiateKnownBackend(knownBackend, op.BackendResolver)
 		diags = diags.Append(kbDiags)
 		if kbDiags.HasErrors() {
