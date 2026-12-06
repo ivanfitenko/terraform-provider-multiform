@@ -1,7 +1,7 @@
 terraform {
   required_providers {
     multiform = {
-      source = "local/multiform"
+      source = "ivanfitenko/multiform"
     }
   }
 }
